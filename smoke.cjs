@@ -1,5 +1,5 @@
 const fs=require('fs'),assert=require('assert'),{createCanvas}=require('@napi-rs/canvas')
-let innerWidth=1000,innerHeight=600,devicePixelRatio=1,canvas=createCanvas(1000,600),nodes={c:canvas},document={getElementById:id=>nodes[id]??={},querySelectorAll:()=>[]},localStorage={},matchMedia=()=>({matches:false}),requestAnimationFrame=()=>{}
+let innerWidth=1000,innerHeight=600,devicePixelRatio=1,canvas=createCanvas(1000,600),nodes={c:canvas},document={createElement:()=>createCanvas(1,1),getElementById:id=>nodes[id]??={},querySelectorAll:()=>[]},localStorage={},matchMedia=()=>({matches:false}),requestAnimationFrame=()=>{}
 eval(fs.readFileSync('index.html','utf8').split('<script>')[1].split('</script>')[0]+`
 function shot(n){draw();fs.writeFileSync('/tmp/'+n+'.png',canvas.toBuffer('image/png'))}
 shot('menu')
