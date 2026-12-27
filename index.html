@@ -15,7 +15,7 @@ button:hover,.down{background:#38617a}#sound,#pause{font-size:10px;padding:9px}
 {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/"}}
 </script>
 <canvas id=world></canvas><canvas id=c></canvas>
-<section id=menu><button id=quality style="position:fixed;top:1.5%;left:3%;font-size:10px;padding:7px" onclick="LEVEL=(LEVEL+9)%10">GRAPHICS</button><header><small>/// &nbsp; COASTAL SERIES &nbsp; / &nbsp; 03</small><h1>SOLAR<br><em>RUN</em></h1></header>
+<section id=menu><button id=quality style="position:fixed;top:1.5%;left:3%;font-size:10px;padding:7px" onclick="manualTier((LEVEL+9)%10)">GRAPHICS</button><button id=automatic style="position:fixed;top:1.5%;left:calc(3% + 119px);font-size:10px;padding:7px" aria-pressed=true onclick="setAutomatic(!stats.auto)">AUTO ON</button><header><small>/// &nbsp; COASTAL SERIES &nbsp; / &nbsp; 03</small><h1>SOLAR<br><em>RUN</em></h1></header>
 <article><div id=pick><button onclick="choose(-1)">❮</button><div id=model></div><button onclick="choose(1)">❯</button></div>
 <button id=route onclick="track=1-track;choose(0)"></button>
 <button class=primary onclick="start()">START RACE &nbsp; ❯❯</button>
@@ -340,6 +340,129 @@ function road(h,center,m){
 }
 // Three.js owns the lower canvas. The transparent canvas above it holds the HUD.
 let view=null, lost=false, fallback=false, closed=false
+// Frame delivery uses RAF intervals before the simulation's delta clamp.
+// CPU submission time and asynchronous GPU query time are separate signals.
+const stats={
+ renderer:'canvas',tier:LEVEL,auto:true,targetMs:1000/60,frames:0,fps:0,
+ frameMs:0,p50Ms:0,p95Ms:0,p99Ms:0,cpuMs:0,gpuMs:null,calls:0,
+ gpuMemoryEstimateMiB:null,textures:0,geometries:0,dimensions:'',hdr:false,
+ passes:0,shadows:false,bloom:false,ao:false,reason:'initial'
+}
+if(typeof window!=='undefined')window.solarStats=stats
+const intervals=new Float64Array(180),ordered=new Float64Array(180)
+let slot=0,sumMs=0,publishIn=0,previousTime=-1,previousMode='',previousRenderer=''
+let slowMs=0,fastMs=0,windowMs=0,windowFrames=0,windowCPU=0,slowStart=-1,settle=1000,retryMs=0
+const roundMs=n=>Math.round(n*100)/100
+function clearWindow(){
+ windowMs=windowFrames=windowCPU=0;slowStart=-1
+}
+function resetMeter(){
+ clearWindow()
+ previousTime=-1;slot=sumMs=publishIn=slowMs=fastMs=0;settle=1000
+ stats.frames=stats.fps=stats.frameMs=stats.p50Ms=stats.p95Ms=stats.p99Ms=stats.cpuMs=0
+ stats.gpuMs=null
+}
+function setAutomatic(on){
+ stats.auto=on
+ const control=$('automatic')
+ control.textContent=on?'AUTO ON':'AUTO OFF'
+ control.setAttribute('aria-pressed',String(on))
+ stats.reason=on?'enabled':'manual'
+ retryMs=0;resetMeter()
+}
+function manualTier(level){
+ setAutomatic(false)
+ LEVEL=level;skyKey=''
+}
+function reportFrames(){
+ const n=stats.frames
+ // Insertion sort into a fixed scratch buffer. No slice, spread or temporary views.
+ for(let i=0;i<n;i++){
+  const value=intervals[i]
+  let j=i
+  while(j>0&&ordered[j-1]>value){ordered[j]=ordered[j-1];j--}
+  ordered[j]=value
+ }
+ stats.fps=Math.round(10000*n/sumMs)/10
+ stats.frameMs=roundMs(sumMs/n)
+ stats.p50Ms=roundMs(ordered[Math.ceil(n*.5)-1])
+ stats.p95Ms=roundMs(ordered[Math.ceil(n*.95)-1])
+ stats.p99Ms=roundMs(ordered[Math.ceil(n*.99)-1])
+}
+function sampleFrame(now,cpu){
+ if(document.hidden||mode!==previousMode||stats.renderer!==previousRenderer){
+  previousMode=mode;previousRenderer=stats.renderer;resetMeter()
+  if(document.hidden)return
+ }
+ const elapsed=now-previousTime,first=previousTime<0
+ previousTime=now
+ if(first||elapsed<=0)return
+ if(stats.frames===intervals.length)sumMs-=intervals[slot]
+ else stats.frames++
+ intervals[slot]=elapsed;sumMs+=elapsed;slot=(slot+1)%intervals.length
+ stats.cpuMs=stats.frames===1?cpu:stats.cpuMs*.9+cpu*.1
+ publishIn-=elapsed
+ if(publishIn<=0){reportFrames();publishIn=250}
+ if(!stats.auto||mode!=='race'||time<0||stats.renderer!=='webgl2'||lost)return
+ if(elapsed>1000){slowMs=fastMs=0;clearWindow();return}
+ retryMs=max(0,retryMs-elapsed)
+ if(settle>0){settle-=elapsed;return}
+ if(elapsed>18.3&&slowStart<0)slowStart=windowMs
+ windowMs+=elapsed;windowFrames++;windowCPU+=cpu
+ if(windowMs<1000)return
+ const mean=windowMs/windowFrames,headroom=windowCPU/windowFrames<12&&
+  (stats.gpuMs===null||stats.gpuMs<12)
+ slowMs=mean>18.3?slowMs+windowMs-(slowMs===0?max(0,slowStart):0):0
+ fastMs=mean<=17&&stats.p95Ms<=18.5&&headroom&&retryMs===0?fastMs+windowMs:0
+ clearWindow()
+ if(slowMs>=3000&&LEVEL>0){
+  LEVEL--;stats.reason='over budget';retryMs=20000;resetMeter()
+ }else if(fastMs>=12000&&LEVEL<9){
+  LEVEL++;stats.reason=stats.gpuMs===null?'trial upgrade':'headroom';resetMeter()
+ }
+}
+function canvasStats(){
+ if(stats.renderer!=='canvas'||stats.tier!==LEVEL||canvasW!==W||canvasH!==H){
+  canvasW=W;canvasH=H
+  stats.renderer='canvas';stats.tier=LEVEL;stats.calls=stats.passes=0
+  stats.hdr=stats.shadows=stats.bloom=stats.ao=false
+  stats.gpuMemoryEstimateMiB=stats.gpuMs=null
+  stats.textures=stats.geometries=0
+  stats.dimensions=$('c').width+'×'+$('c').height
+  resetMeter()
+ }
+}
+let canvasW=0,canvasH=0
+// Query one frame at a time. Never wait for the GPU or publish disjoint measurements.
+function makeTimer(gl){
+ const ext=gl.getExtension?.('EXT_disjoint_timer_query_webgl2')
+ let query=ext?gl.createQuery():null,pending=false,skip=0,generation=0,sampled=-1
+ function invalidate(){generation++;stats.gpuMs=null}
+ function begin(){
+  if(!query||gl.isContextLost())return false
+  if(pending){
+   if(!gl.getQueryParameter(query,gl.QUERY_RESULT_AVAILABLE))return false
+   pending=false
+   if(gl.getParameter(ext.GPU_DISJOINT_EXT))invalidate()
+   else if(sampled===generation){
+    const ms=gl.getQueryParameter(query,gl.QUERY_RESULT)/1e6
+    stats.gpuMs=roundMs(stats.gpuMs===null?ms:stats.gpuMs*.8+ms*.2)
+   }
+  }
+  if(skip>0){skip--;return false}
+  skip=7
+  if(gl.getQuery(ext.TIME_ELAPSED_EXT,gl.CURRENT_QUERY))return false
+  gl.beginQuery(ext.TIME_ELAPSED_EXT,query)
+  sampled=generation
+  return true
+ }
+ function end(){
+  if(!gl.isContextLost()){gl.endQuery(ext.TIME_ELAPSED_EXT);pending=true}
+ }
+ function dispose(){if(query)gl.deleteQuery(query);query=null}
+ return {begin,end,dispose,invalidate}
+}
+
 const world=$('world')
 function centerline(d){
  const q=max(0,d)
@@ -348,7 +471,7 @@ function centerline(d){
 function releaseView(){
  const previous=view
  view=null
- if(typeof window!=='undefined')window.solarStats=null
+ canvasStats()
  if(previous)try{previous.dispose()}catch(error){console.error(error)}
 }
 function useCanvas(error){
@@ -366,6 +489,7 @@ function draw(){
    return
   }catch(error){useCanvas(error)}
  }
+ canvasStats()
  // This also covers pending imports, missing WebGL2 and a paused lost context.
  if(mode==='menu'){
   const text=LEVEL===9?'CANVAS • AUTO':'CANVAS • '+LEVEL
@@ -549,11 +673,17 @@ function makeScene(T,EffectComposer,RenderPass,ShaderPass,OutputPass,FXAAPass,Ro
  const contact=keep(new T.MeshBasicMaterial({transparent:true,depthWrite:false,map:keep(new T.CanvasTexture(layer(128,128,()=>glow(64,64,64,'#000000fa'))))}))
  const shadows=add(new T.PlaneGeometry(3.4,6.4).rotateX(-PI/2),contact,6,false,false)
  const jets=add(new T.ConeGeometry(.104,1.3,12).rotateX(PI/2),bulb(.08,1.45,3),2,false,false)
+ carBatches[0].setColorAt(0,rgb)
+ const paintKeys=new Array(6).fill(null)
  let count=0,wings=0
  function placeCar(d,lateral,yaw,id,color){
   const a=centerline(d)+lateral*6
   for(let j=0;j<carBatches.length;j++)put(carBatches[j],count,a,0,d,yaw,1,j===3?(id===1?1.09:id===2?.96:1):1,1)
-  carBatches[0].setColorAt(count,rgb.setHex(parseInt(color.slice(1),16)))
+  if(paintKeys[count]!==color){
+   paintKeys[count]=color
+   carBatches[0].setColorAt(count,rgb.setHex(parseInt(color.slice(1),16)))
+   carBatches[0].instanceColor.needsUpdate=true
+  }
   put(shadows,count,a,.012,d,yaw)
   if(id!==1)put(spoilers,wings++,a,0,d,yaw)
   count++
@@ -607,8 +737,40 @@ function makeScene(T,EffectComposer,RenderPass,ShaderPass,OutputPass,FXAAPass,Ro
  const uniforms=grade.uniforms
  uniforms.lights.value=mask.texture
  const scales=[.48,.54,.6,.68,.74,.8,.86,.92,1,1.13]
- const stats=window.solarStats={tier:-1,calls:0,fps:0,dimensions:'',hdr}
- let oldTrack=-1,oldLevel=-1,oldDpr=0,width=0,height=0,samples=0,then=performance.now()
+  // Model owned buffer capacity, not total device VRAM. Both track textures are
+ // included even before upload. PMREM caches, browser surfaces and drivers are excluded.
+ let assetBytes=0
+ for(const item of resources){
+  if(item.isBufferGeometry){
+   if(item.index)assetBytes+=item.index.array.byteLength
+   for(const key in item.attributes)assetBytes+=item.attributes[key].array.byteLength
+  }else if(item.isInstancedMesh){
+   assetBytes+=item.instanceMatrix.array.byteLength
+   if(item.instanceColor)assetBytes+=item.instanceColor.array.byteLength
+  }else if(item.isTexture&&item.image){
+   const pixels=item.image.width*item.image.height
+   assetBytes+=pixels*(item.type===T.HalfFloatType?8:4)*(item.generateMipmaps?4/3:1)
+  }
+ }
+ let vsmAllocated=false,maskAllocated=false
+ const timer=keep(makeTimer(context))
+ function describe(w,h){
+  stats.renderer='webgl2';stats.hdr=hdr;stats.tier=LEVEL
+  stats.shadows=sun.castShadow;stats.bloom=uniforms.bloom.value;stats.ao=uniforms.ao.value
+  stats.passes=4+(stats.shadows?3:0)+(stats.bloom?1:0)
+  vsmAllocated=vsmAllocated||stats.shadows
+  maskAllocated=stats.bloom||(maskAllocated&&mask.width===lastMaskW&&mask.height===lastMaskH)
+  lastMaskW=mask.width;lastMaskH=mask.height
+  const bytesPerPixel=(hdr?8:4)+4
+  const targets=(2*w*h+(maskAllocated?mask.width*mask.height:0))*bytesPerPixel
+  const variance=vsmAllocated?shadow.mapSize.x*shadow.mapSize.y*16:0
+  stats.gpuMemoryEstimateMiB=Math.round((assetBytes+targets+variance)/104857.6)/10
+  stats.dimensions=w+'×'+h
+  timer.invalidate();resetMeter()
+ }
+ let lastMaskW=0,lastMaskH=0
+
+ let oldTrack=-1,oldLevel=-1,oldDpr=0,width=0,height=0
  function configure(){
   const night=track===1
   scene.background=scene.environment=skies[track]
@@ -638,8 +800,7 @@ function makeScene(T,EffectComposer,RenderPass,ShaderPass,OutputPass,FXAAPass,Ro
    mask.setSize(max(1,w>>1),max(1,h>>1))
    uniforms.pixel.value.set(1/w,1/h)
   }
-  samples=0;then=performance.now();stats.fps=0
-  stats.dimensions=w+'×'+h;stats.tier=LEVEL
+  describe(w,h)
   width=W;height=H;oldDpr=devicePixelRatio;oldTrack=track;oldLevel=LEVEL
  }
  function layout(){
@@ -711,7 +872,6 @@ function makeScene(T,EffectComposer,RenderPass,ShaderPass,OutputPass,FXAAPass,Ro
    if(d> -1.8&&d<155)placeCar(d,b.x,0,b.i,b.color)
   }
   for(let j=0;j<carBatches.length;j++)finish(carBatches[j],count)
-  carBatches[0].instanceColor.needsUpdate=true
   finish(spoilers,wings);finish(shadows,count)
   red.color.r=keys.s?9:4
   jets.visible=!menu&&!!nitro
@@ -722,6 +882,8 @@ function makeScene(T,EffectComposer,RenderPass,ShaderPass,OutputPass,FXAAPass,Ro
  }
  function render(){
   if(oldLevel!==LEVEL||oldTrack!==track||width!==W||height!==H||oldDpr!==devicePixelRatio)configure()
+  const timed=timer.begin()
+  try{
   renderer.info.reset()
   layout()
   if(uniforms.bloom.value){
@@ -737,8 +899,11 @@ function makeScene(T,EffectComposer,RenderPass,ShaderPass,OutputPass,FXAAPass,Ro
   uniforms.depthMap.value=composer.readBuffer.depthTexture
   composer.render(0)
   stats.calls=renderer.info.render.calls
-  const now=performance.now()
-  if(++samples>=60){stats.fps=Math.round(samples*1000/(now-then));samples=0;then=now}
+  if(renderer.info.memory){
+   stats.textures=renderer.info.memory.textures
+   stats.geometries=renderer.info.memory.geometries
+  }
+  }finally{if(timed)timer.end()}
  }
  return {render,dispose}
  }catch(error){dispose();throw error}
@@ -840,7 +1005,7 @@ function step(dt){
 const alias={arrowup:'w',arrowdown:'s',arrowleft:'a',arrowright:'d'}
 onkeydown=onkeyup=e=>{
  let k=e.key.toLowerCase()
- if(/^[0-9]$/.test(k)){LEVEL=Number(k);skyKey='';return}
+ if(/^[0-9]$/.test(k)){manualTier(Number(k));return}
  if(k===' '||alias[k])e.preventDefault()
  keys[alias[k]||k]=e.type==='keydown'
  if(e.type==='keydown'&&!e.repeat){
@@ -852,13 +1017,19 @@ for(let el of document.querySelectorAll('[data-k]')){
  el.onlostpointercapture=()=>{keys[el.dataset.k]=false;el.classList.remove('down')}
 }
 onblur=()=>{if(mode==='race')toggle()}
+if(typeof document.addEventListener==='function'){
+ document.addEventListener('visibilitychange',resetMeter)
+ if(typeof screen!=='undefined'&&screen.orientation?.addEventListener)
+  screen.orientation.addEventListener('change',resize)
+}
 function frame(now){
+ const cpuStart=performance.now()
  let dt=min(.1,(now-last)/1000);last=now
  clock+=dt
  accumulator+=dt
  while(accumulator>=1/60){if(mode==='race'){step(1/120);if(mode==='race')step(1/120);lag+=(steer-lag)*.135}accumulator-=1/60}
  if(gain){gain.gain.setTargetAtTime(!muted&&mode==='race'?.065:0,audio.currentTime,.04);osc.frequency.setTargetAtTime(46+v*1.45+v%16*3,audio.currentTime,.035)}
- draw();requestAnimationFrame(frame)
+ draw();sampleFrame(now,performance.now()-cpuStart);requestAnimationFrame(frame)
 }
 home();boot();requestAnimationFrame(frame)
 </script></html>
