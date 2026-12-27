@@ -13,10 +13,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: Run WebGL2 in headless Chrome
         run: |
           python3 -m http.server 8080 --bind 127.0.0.1 >/tmp/server.log 2>&1 &
-          if test -f browser-test.cjs; then node browser-test.cjs; else
-            google-chrome --headless --enable-unsafe-swiftshader --use-gl=angle --use-angle=swiftshader --window-size=800,450 --virtual-time-budget=8000 --dump-dom http://127.0.0.1:8080/ >/tmp/game.html
-            grep -o 'WEBGL • HIGH</button>' /tmp/game.html
-          fi
+          node browser-test.cjs
